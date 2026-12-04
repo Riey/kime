@@ -14,6 +14,7 @@ kime-version = { path = "../../tools/version" }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = [
     "client",
+    "staging",
     "unstable",
 ] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }

@@ -21,6 +21,8 @@ const MAX_WIDTH: f32 = 520.0;
 
 const BACKGROUND: u32 = 0xff_20_22_28;
 const HIGHLIGHT: u32 = 0xff_3a_5f_9a;
+const HOVER: u32 = 0xff_30_34_3d;
+const PRESSED: u32 = 0xff_2d_4a_78;
 const TEXT: u32 = 0xff_e6_e6_e6;
 const DIM: u32 = 0xff_8c_90_99;
 
@@ -35,6 +37,16 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u32>,
+    /// Vertical extent `(top, bottom)` in buffer pixels of each row on the
+    /// page, in page order, for hit testing pointer input.
+    pub rows: Vec<(f32, f32)>,
+}
+
+impl Image {
+    /// The page row under buffer-pixel height `y`, if any.
+    pub fn row_at(&self, y: f32) -> Option<usize> {
+        row_at(&self.rows, y)
+    }
 }
 
 impl CandidateRenderer {
@@ -118,7 +130,16 @@ impl CandidateRenderer {
         }
     }
 
-    pub fn render(&self, candidates: &CandidateState, scale: i32) -> Image {
+    /// Draw the current page. `hover` and `pressed` are page rows under the
+    /// pointer and under a held mouse button; `pressed` wins over the keyboard
+    /// highlight, which wins over `hover`.
+    pub fn render(
+        &self,
+        candidates: &CandidateState,
+        scale: i32,
+        hover: Option<usize>,
+        pressed: Option<usize>,
+    ) -> Image {
         let s = scale.max(1) as f32;
         let px = PxScale::from(FONT_SIZE * s);
         let scaled = self.font.as_scaled(px);
@@ -165,13 +186,24 @@ impl CandidateRenderer {
             width: width as u32,
             height: height as u32,
             pixels: vec![BACKGROUND; width as usize * height as usize],
+            rows: Vec::with_capacity(entries.len()),
         };
         let max_x = width - padding;
 
         for (i, (hanja, meaning)) in entries.iter().enumerate() {
             let top = padding + i as f32 * row_height;
-            if page_start + i == candidates.cursor() {
-                fill_rect(&mut image, 0.0, top, width, row_height, HIGHLIGHT);
+            image.rows.push((top, top + row_height));
+            let background = if pressed == Some(i) {
+                Some(PRESSED)
+            } else if page_start + i == candidates.cursor() {
+                Some(HIGHLIGHT)
+            } else if hover == Some(i) {
+                Some(HOVER)
+            } else {
+                None
+            };
+            if let Some(color) = background {
+                fill_rect(&mut image, 0.0, top, width, row_height, color);
             }
             let baseline = top + (ROW_SPACING * s / 2.0) + scaled.ascent();
             self.draw_text(&mut image, px, padding, baseline, max_x, &labels[i], DIM);
@@ -188,6 +220,12 @@ impl CandidateRenderer {
 
         image
     }
+}
+
+/// The row of `rows` (as in [`Image::rows`]) under buffer-pixel height `y`.
+pub fn row_at(rows: &[(f32, f32)], y: f32) -> Option<usize> {
+    rows.iter()
+        .position(|&(top, bottom)| (top..bottom).contains(&y))
 }
 
 fn fill_rect(image: &mut Image, x: f32, y: f32, w: f32, h: f32, color: u32) {
@@ -242,9 +280,25 @@ mod tests {
             width: 4,
             height: 4,
             pixels: vec![0; 16],
+            rows: Vec::new(),
         };
         fill_rect(&mut image, 2.0, 2.0, 10.0, 10.0, 1);
         assert_eq!(image.pixels.iter().filter(|&&p| p == 1).count(), 4);
+    }
+
+    #[test]
+    fn row_at_hits_half_open_rows() {
+        let image = Image {
+            width: 1,
+            height: 1,
+            pixels: vec![0],
+            rows: vec![(6.0, 30.0), (30.0, 54.0)],
+        };
+        assert_eq!(image.row_at(0.0), None);
+        assert_eq!(image.row_at(6.0), Some(0));
+        assert_eq!(image.row_at(29.9), Some(0));
+        assert_eq!(image.row_at(30.0), Some(1));
+        assert_eq!(image.row_at(54.0), None);
     }
 }
 
@@ -274,7 +328,7 @@ fn dump_sample_page() {
     ] {
         engine.press_key(kime_engine_core::Key::normal(code), &config);
     }
-    let image = renderer.render(engine.candidates().unwrap(), 2);
+    let image = renderer.render(engine.candidates().unwrap(), 2, Some(4), None);
     let mut bytes = Vec::new();
     bytes.extend(image.width.to_le_bytes());
     bytes.extend(image.height.to_le_bytes());

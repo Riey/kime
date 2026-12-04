@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use kime_engine_core::{
     load_engine_config_from_config_dir, CandidateState, Config, InputEngine, InputResult, Key,
-    KeyCode, ModifierState,
+    KeyCode, ModifierState, CANDIDATE_PAGE_SIZE,
 };
 
 use mio::{unix::SourceFd, Events as MioEvents, Interest, Poll, Token};
@@ -16,6 +16,7 @@ use wayland_client::{
         wl_buffer::{self, WlBuffer},
         wl_compositor::WlCompositor,
         wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
+        wl_pointer::{self, ButtonState, WlPointer},
         wl_registry::{self, WlRegistry},
         wl_seat::{self, WlSeat},
         wl_shm::{Format as ShmFormat, WlShm},
@@ -32,6 +33,11 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
 };
 
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{Shape as CursorShape, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+};
+
 use wayland_protocols::wp::input_method::zv1::client::{
     zwp_input_method_context_v1::{self, ZwpInputMethodContextV1},
     zwp_input_method_v1::{self, ZwpInputMethodV1},
@@ -42,7 +48,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
-use crate::popup::{image_to_memfd, CandidateRenderer};
+use crate::popup::{image_to_memfd, row_at, CandidateRenderer};
 use crate::{PressState, RepeatInfo};
 
 use xkbcommon::xkb::{
@@ -59,6 +65,13 @@ const POLL_TIMER: Token = Token(1);
 /// protocol promises to deliver.
 const POLL_CANDIDATE: Token = Token(2);
 
+/// `BTN_LEFT` from linux/input-event-codes.h.
+const BTN_LEFT: u32 = 0x110;
+/// Scroll distance, in `wl_pointer.axis` units, that pages the candidate list
+/// once. One wheel notch is 10 on most compositors; touchpads add up smaller
+/// steps.
+const SCROLL_PER_PAGE: f64 = 10.0;
+
 /// Registry state for binding globals
 struct Globals {
     seat: Option<WlSeat>,
@@ -67,6 +80,7 @@ struct Globals {
     im_v1: Option<ZwpInputMethodV1>,
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
+    cursor_shape: Option<WpCursorShapeManagerV1>,
 }
 
 /// The hanja candidate list shown as an input method popup (v2 only).
@@ -76,7 +90,11 @@ struct CandidatePopup {
     /// From `wl_surface.preferred_buffer_scale`.
     scale: i32,
     /// What is on screen, to skip redundant redraws.
-    drawn: Option<(CandidateState, i32)>,
+    drawn: Option<(CandidateState, i32, Option<usize>, Option<usize>)>,
+    /// Page row the left button went down on; it picks only if released there.
+    pressed: Option<usize>,
+    /// Row extents of what is on screen, in buffer pixels.
+    rows: Vec<(f32, f32)>,
 }
 
 impl Drop for CandidatePopup {
@@ -154,6 +172,12 @@ pub struct AppState {
     renderer: Option<CandidateRenderer>,
     popup: Option<CandidatePopup>,
     qh: Option<QueueHandle<Self>>,
+    pointer: Option<WlPointer>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    /// Surface-local height of the pointer while it is over the popup.
+    pointer_y: Option<f64>,
+    /// Scroll not yet turned into a page move.
+    scroll: f64,
 
     // Wayland state
     globals: Globals,
@@ -176,6 +200,10 @@ impl AppState {
             renderer: None,
             popup: None,
             qh: None,
+            pointer: None,
+            cursor_shape_device: None,
+            pointer_y: None,
+            scroll: 0.0,
             serial: 0,
             timer,
             // For v1, provide default repeat info since older protocols might not provide it
@@ -196,6 +224,7 @@ impl AppState {
                 im_v1: None,
                 compositor: None,
                 shm: None,
+                cursor_shape: None,
             },
             im_v2: None,
             im_v1: None,
@@ -402,14 +431,20 @@ impl AppState {
                 popup,
                 scale: 1,
                 drawn: None,
+                pressed: None,
+                rows: Vec::new(),
             }
         });
 
-        if popup.drawn == Some((candidates, popup.scale)) {
+        let hover = self
+            .pointer_y
+            .and_then(|y| row_at(&popup.rows, (y * popup.scale as f64) as f32));
+        let drawn = Some((candidates, popup.scale, hover, popup.pressed));
+        if popup.drawn == drawn {
             return;
         }
 
-        let image = renderer.render(&candidates, popup.scale);
+        let image = renderer.render(&candidates, popup.scale, hover, popup.pressed);
         let size = (image.width * image.height * 4) as i32;
         let file = match image_to_memfd(&image) {
             Ok(file) => file,
@@ -436,7 +471,63 @@ impl AppState {
             .surface
             .damage_buffer(0, 0, image.width as i32, image.height as i32);
         popup.surface.commit();
-        popup.drawn = Some((candidates, popup.scale));
+        popup.drawn = drawn;
+        popup.rows = image.rows;
+    }
+
+    /// The page row under the pointer, if it is over one.
+    fn pointer_row(&self) -> Option<usize> {
+        let (y, popup) = (self.pointer_y?, self.popup.as_ref()?);
+        row_at(&popup.rows, (y * popup.scale as f64) as f32)
+    }
+
+    /// Left button down: arm the row under the pointer, like a button.
+    fn press_popup(&mut self) {
+        let row = self.pointer_row();
+        if let Some(popup) = self.popup.as_mut() {
+            popup.pressed = row;
+        }
+    }
+
+    /// Left button up: pick the armed row if the pointer is still on it, so
+    /// dragging off a row cancels the click.
+    fn release_popup(&mut self) {
+        let row = self.pointer_row();
+        let Some(pressed) = self.popup.as_mut().and_then(|p| p.pressed.take()) else {
+            return;
+        };
+        let Some(candidates) = self.engine.candidates().copied() else {
+            return;
+        };
+        if row != Some(pressed) {
+            return;
+        }
+        let index = candidates.page() * CANDIDATE_PAGE_SIZE + pressed;
+        let ret = self.engine.select_candidate(index);
+        self.process_input_result_v2(ret);
+    }
+
+    /// Scrolling over the popup pages the candidate list.
+    fn scroll_popup(&mut self, value: f64) {
+        if self.pointer_y.is_none() {
+            return;
+        }
+        // The armed row would point at a different candidate on another page.
+        if let Some(popup) = self.popup.as_mut() {
+            popup.pressed = None;
+        }
+        // Reverse direction resets, so a flick back does not have to undo the
+        // remainder of the other way first.
+        if self.scroll.signum() != value.signum() {
+            self.scroll = 0.0;
+        }
+        self.scroll += value;
+        while self.scroll.abs() >= SCROLL_PER_PAGE {
+            let delta = self.scroll.signum();
+            self.scroll -= delta * SCROLL_PER_PAGE;
+            let ret = self.engine.move_candidate_page(delta as isize);
+            self.process_input_result_v2(ret);
+        }
     }
 
     /// Keep the poller watching the candidate window for exactly as long as the
@@ -827,6 +918,11 @@ impl Dispatch<WlRegistry, ()> for AppState {
                         registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ());
                     state.globals.compositor = Some(compositor);
                 }
+                "wp_cursor_shape_manager_v1" => {
+                    let manager =
+                        registry.bind::<WpCursorShapeManagerV1, _, _>(name, version.min(1), qh, ());
+                    state.globals.cursor_shape = Some(manager);
+                }
                 "wl_shm" => {
                     let shm = registry.bind::<WlShm, _, _>(name, version.min(1), qh, ());
                     state.globals.shm = Some(shm);
@@ -845,15 +941,100 @@ impl Dispatch<WlRegistry, ()> for AppState {
 // Seat dispatch (no-op, just need to bind)
 impl Dispatch<WlSeat, ()> for AppState {
     fn event(
-        _state: &mut Self,
-        _seat: &WlSeat,
-        _event: wl_seat::Event,
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
         _data: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        // The pointer only ever reports on our own surfaces, i.e. the
+        // candidate popup, so taking it does not interfere with other clients.
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            let has_pointer = caps.contains(wl_seat::Capability::Pointer);
+            if has_pointer && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            } else if !has_pointer {
+                if let Some(device) = state.cursor_shape_device.take() {
+                    device.destroy();
+                }
+                if let Some(pointer) = state.pointer.take() {
+                    pointer.release();
+                }
+                state.pointer_y = None;
+            }
+        }
     }
 }
+
+impl Dispatch<WlPointer, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        pointer: &WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_y,
+                ..
+            } => {
+                let on_popup = state.popup.as_ref().is_some_and(|p| p.surface == surface);
+                state.pointer_y = on_popup.then_some(surface_y);
+                state.scroll = 0.0;
+                if !on_popup {
+                    return;
+                }
+                // Without this the cursor over the popup is whatever the
+                // compositor left there, possibly nothing at all.
+                if state.cursor_shape_device.is_none() {
+                    if let Some(manager) = state.globals.cursor_shape.as_ref() {
+                        state.cursor_shape_device = Some(manager.get_pointer(pointer, qh, ()));
+                    }
+                }
+                if let Some(device) = state.cursor_shape_device.as_ref() {
+                    device.set_shape(serial, CursorShape::Default);
+                }
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_y = None;
+                if let Some(popup) = state.popup.as_mut() {
+                    popup.pressed = None;
+                }
+            }
+            wl_pointer::Event::Motion { surface_y, .. } => {
+                if state.pointer_y.is_some() {
+                    state.pointer_y = Some(surface_y);
+                }
+            }
+            wl_pointer::Event::Button {
+                button: BTN_LEFT,
+                state: WEnum::Value(button_state),
+                ..
+            } => match button_state {
+                ButtonState::Pressed => state.press_popup(),
+                ButtonState::Released => state.release_popup(),
+                _ => {}
+            },
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => state.scroll_popup(value),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(AppState: ignore WpCursorShapeManagerV1);
+delegate_noop!(AppState: ignore WpCursorShapeDeviceV1);
 
 // Input method manager v2 dispatch (no events)
 delegate_noop!(AppState: ignore ZwpInputMethodManagerV2);

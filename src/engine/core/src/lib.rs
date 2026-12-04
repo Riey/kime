@@ -73,6 +73,31 @@ impl InputEngine {
             .set_frontend_draws(frontend_draws);
     }
 
+    /// Pick the candidate at absolute `index` (a click on the list drawn by
+    /// the frontend), committing it and ending the session.
+    #[cfg(feature = "hanja")]
+    pub fn select_candidate(&mut self, index: usize) -> InputResult {
+        if self.engine_impl.mode == Some(InputMode::Hanja)
+            && self
+                .engine_impl
+                .hanja_mode
+                .select(index, &mut self.commit_buf)
+        {
+            self.engine_impl.leave_mode();
+        }
+        self.current_result()
+    }
+
+    /// Page the candidate list by `delta` pages (the scroll wheel over the list
+    /// drawn by the frontend).
+    #[cfg(feature = "hanja")]
+    pub fn move_candidate_page(&mut self, delta: isize) -> InputResult {
+        if self.engine_impl.mode == Some(InputMode::Hanja) {
+            self.engine_impl.hanja_mode.move_page(delta);
+        }
+        self.current_result()
+    }
+
     /// The candidate list of the active session, for frontends that draw it.
     #[cfg(feature = "hanja")]
     pub fn candidates(&self) -> Option<&CandidateState> {

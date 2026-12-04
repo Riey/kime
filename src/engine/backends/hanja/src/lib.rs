@@ -217,6 +217,34 @@ impl HanjaMode {
         }
     }
 
+    /// Commit the candidate at absolute `index` and end the session, as a
+    /// frontend that draws the list does for a mouse click. `false` when there
+    /// is no session or `index` is out of range.
+    pub fn select(&mut self, index: usize, commit_buf: &mut String) -> bool {
+        let Some(hanja) = self.state.as_ref().and_then(|state| state.key_at(index)) else {
+            return false;
+        };
+
+        commit_buf.push_str(hanja);
+        self.state = None;
+        if let Some(client) = self.client.take() {
+            client.cancel();
+        }
+        true
+    }
+
+    /// Move whole pages, as for the scroll wheel. `false` when nothing moved.
+    pub fn move_page(&mut self, delta: isize) -> bool {
+        let moved = self
+            .state
+            .as_mut()
+            .is_some_and(|state| state.move_page(delta));
+        if moved {
+            self.sync_renderer();
+        }
+        moved
+    }
+
     /// fd that becomes readable when the renderer reports a mouse selection.
     pub fn ready_fd(&self) -> Option<std::os::unix::io::RawFd> {
         self.client.as_ref().map(Client::ready_fd)

@@ -1941,6 +1941,7 @@ dependencies = [
 name = "kime-wayland"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "kime-engine-core",
  "kime-version",
  "libc",

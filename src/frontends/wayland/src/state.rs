@@ -3,8 +3,8 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use kime_engine_core::{
-    load_engine_config_from_config_dir, Config, InputEngine, InputResult, Key, KeyCode,
-    ModifierState,
+    load_engine_config_from_config_dir, CandidateState, Config, InputEngine, InputResult, Key,
+    KeyCode, ModifierState,
 };
 
 use mio::{unix::SourceFd, Events as MioEvents, Interest, Poll, Token};
@@ -13,9 +13,14 @@ use timerfd_mio::TimerFd;
 use wayland_client::{
     delegate_noop, event_created_child,
     protocol::{
+        wl_buffer::{self, WlBuffer},
+        wl_compositor::WlCompositor,
         wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
         wl_registry::{self, WlRegistry},
         wl_seat::{self, WlSeat},
+        wl_shm::{Format as ShmFormat, WlShm},
+        wl_shm_pool::WlShmPool,
+        wl_surface::{self, WlSurface},
     },
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
@@ -24,6 +29,7 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2::{self, ZwpInputMethodKeyboardGrabV2},
     zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
     zwp_input_method_v2::{self, ZwpInputMethodV2},
+    zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
 };
 
 use wayland_protocols::wp::input_method::zv1::client::{
@@ -36,6 +42,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
+use crate::popup::{image_to_memfd, CandidateRenderer};
 use crate::{PressState, RepeatInfo};
 
 use xkbcommon::xkb::{
@@ -58,6 +65,25 @@ struct Globals {
     im_manager_v2: Option<ZwpInputMethodManagerV2>,
     vk_manager: Option<ZwpVirtualKeyboardManagerV1>,
     im_v1: Option<ZwpInputMethodV1>,
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+}
+
+/// The hanja candidate list shown as an input method popup (v2 only).
+struct CandidatePopup {
+    surface: WlSurface,
+    popup: ZwpInputPopupSurfaceV2,
+    /// From `wl_surface.preferred_buffer_scale`.
+    scale: i32,
+    /// What is on screen, to skip redundant redraws.
+    drawn: Option<(CandidateState, i32)>,
+}
+
+impl Drop for CandidatePopup {
+    fn drop(&mut self) {
+        self.popup.destroy();
+        self.surface.destroy();
+    }
 }
 
 /// Input method v2 state
@@ -124,6 +150,10 @@ pub struct AppState {
     /// The engine's candidate pipe we are watching, paired with our own `dup` of
     /// it that is actually registered with the poller.
     candidate: Option<(RawFd, OwnedFd)>,
+    /// Set when the frontend draws the candidate list itself (input method v2).
+    renderer: Option<CandidateRenderer>,
+    popup: Option<CandidatePopup>,
+    qh: Option<QueueHandle<Self>>,
 
     // Wayland state
     globals: Globals,
@@ -143,6 +173,9 @@ impl AppState {
             numlock: false,
             engine_ready: true,
             candidate: None,
+            renderer: None,
+            popup: None,
+            qh: None,
             serial: 0,
             timer,
             // For v1, provide default repeat info since older protocols might not provide it
@@ -161,6 +194,8 @@ impl AppState {
                 im_manager_v2: None,
                 vk_manager: None,
                 im_v1: None,
+                compositor: None,
+                shm: None,
             },
             im_v2: None,
             im_v1: None,
@@ -201,6 +236,23 @@ impl AppState {
         let im = im_manager.get_input_method(seat, qh, ());
         let grab = im.grab_keyboard(qh, ());
         let vk = vk_manager.create_virtual_keyboard(seat, qh, ());
+
+        // Draw the candidate list as a popup surface: unlike the
+        // kime-candidate-window toplevel it never takes focus, so it cannot
+        // deactivate the text input it belongs to.
+        if self.globals.compositor.is_some() && self.globals.shm.is_some() {
+            let (font, index) = self.config.candidate_font.clone();
+            match CandidateRenderer::new(font, index) {
+                Some(renderer) => {
+                    self.renderer = Some(renderer);
+                    self.qh = Some(qh.clone());
+                    self.engine.set_frontend_draws_candidates(true);
+                }
+                None => log::warn!(
+                    "candidate_font could not be loaded; falling back to kime-candidate-window"
+                ),
+            }
+        }
 
         self.im_v2 = Some(InputMethodV2State {
             im,
@@ -317,7 +369,74 @@ impl AppState {
             }
 
             self.sync_candidate_registration(poll.registry());
+            self.update_candidate_popup();
         }
+    }
+
+    /// Show, redraw or hide the candidate popup to match the engine.
+    fn update_candidate_popup(&mut self) {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let wanted = self.engine.candidates().copied();
+
+        let Some(candidates) = wanted else {
+            self.popup = None;
+            return;
+        };
+
+        let (Some(im), Some(compositor), Some(shm), Some(qh)) = (
+            self.im_v2.as_ref(),
+            self.globals.compositor.as_ref(),
+            self.globals.shm.as_ref(),
+            self.qh.as_ref(),
+        ) else {
+            return;
+        };
+
+        let popup = self.popup.get_or_insert_with(|| {
+            let surface = compositor.create_surface(qh, ());
+            let popup = im.im.get_input_popup_surface(&surface, qh, ());
+            CandidatePopup {
+                surface,
+                popup,
+                scale: 1,
+                drawn: None,
+            }
+        });
+
+        if popup.drawn == Some((candidates, popup.scale)) {
+            return;
+        }
+
+        let image = renderer.render(&candidates, popup.scale);
+        let size = (image.width * image.height * 4) as i32;
+        let file = match image_to_memfd(&image) {
+            Ok(file) => file,
+            Err(e) => {
+                log::error!("Failed to allocate candidate popup buffer: {}", e);
+                return;
+            }
+        };
+        let pool = shm.create_pool(file.as_fd(), size, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            image.width as i32,
+            image.height as i32,
+            image.width as i32 * 4,
+            ShmFormat::Argb8888,
+            qh,
+            (),
+        );
+        pool.destroy();
+
+        popup.surface.set_buffer_scale(popup.scale);
+        popup.surface.attach(Some(&buffer), 0, 0);
+        popup
+            .surface
+            .damage_buffer(0, 0, image.width as i32, image.height as i32);
+        popup.surface.commit();
+        popup.drawn = Some((candidates, popup.scale));
     }
 
     /// Keep the poller watching the candidate window for exactly as long as the
@@ -702,6 +821,16 @@ impl Dispatch<WlRegistry, ()> for AppState {
                     );
                     state.globals.vk_manager = Some(mgr);
                 }
+                "wl_compositor" => {
+                    // v6 for wl_surface.preferred_buffer_scale.
+                    let compositor =
+                        registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ());
+                    state.globals.compositor = Some(compositor);
+                }
+                "wl_shm" => {
+                    let shm = registry.bind::<WlShm, _, _>(name, version.min(1), qh, ());
+                    state.globals.shm = Some(shm);
+                }
                 "zwp_input_method_v1" => {
                     log::debug!("Binding zwp_input_method_v1");
                     let im = registry.bind::<ZwpInputMethodV1, _, _>(name, version.min(1), qh, ());
@@ -728,6 +857,45 @@ impl Dispatch<WlSeat, ()> for AppState {
 
 // Input method manager v2 dispatch (no events)
 delegate_noop!(AppState: ignore ZwpInputMethodManagerV2);
+delegate_noop!(AppState: ignore WlCompositor);
+delegate_noop!(AppState: ignore WlShm);
+delegate_noop!(AppState: ignore WlShmPool);
+// The compositor positions the popup; the text input rectangle is not needed.
+delegate_noop!(AppState: ignore ZwpInputPopupSurfaceV2);
+
+impl Dispatch<WlBuffer, ()> for AppState {
+    fn event(
+        _state: &mut Self,
+        buffer: &WlBuffer,
+        event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // Each frame gets its own buffer; free it once the compositor is done.
+        if let wl_buffer::Event::Release = event {
+            buffer.destroy();
+        }
+    }
+}
+
+impl Dispatch<WlSurface, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        surface: &WlSurface,
+        event: wl_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event {
+            if let Some(popup) = state.popup.as_mut().filter(|p| &p.surface == surface) {
+                // `drawn` no longer matches, so the next update redraws.
+                popup.scale = factor.max(1);
+            }
+        }
+    }
+}
 delegate_noop!(AppState: ignore ZwpVirtualKeyboardManagerV1);
 delegate_noop!(AppState: ignore ZwpVirtualKeyboardV1);
 

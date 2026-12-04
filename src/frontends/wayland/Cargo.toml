@@ -7,6 +7,7 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+ab_glyph = "0.2"
 kime-engine-core = { path = "../../engine/core" }
 kime-version = { path = "../../tools/version" }
 

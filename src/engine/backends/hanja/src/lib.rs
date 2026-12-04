@@ -156,6 +156,10 @@ pub struct HanjaMode {
     /// The frontend draws the candidates itself from [`HanjaMode::candidates`],
     /// so no `kime-candidate-window` process is spawned.
     frontend_draws: bool,
+    /// The last session ended by committing a hanja, so the syllable it
+    /// replaced is used up. Otherwise (cancel, or a key the list does not
+    /// handle) composition resumes with that syllable.
+    committed: bool,
 }
 
 impl Default for HanjaMode {
@@ -170,6 +174,7 @@ impl HanjaMode {
             state: None,
             client: None,
             frontend_draws: false,
+            committed: false,
         }
     }
 
@@ -177,6 +182,11 @@ impl HanjaMode {
     /// `kime-candidate-window`. Takes effect from the next session.
     pub fn set_frontend_draws(&mut self, frontend_draws: bool) {
         self.frontend_draws = frontend_draws;
+    }
+
+    /// Whether the session that just ended committed a hanja. Clears the flag.
+    pub fn take_committed(&mut self) -> bool {
+        std::mem::take(&mut self.committed)
     }
 
     /// The live candidate session, if any.
@@ -192,6 +202,8 @@ impl HanjaMode {
         let Some(state) = CandidateState::new(entries) else {
             return false;
         };
+
+        self.committed = false;
 
         if self.frontend_draws {
             self.state = Some(state);
@@ -226,6 +238,7 @@ impl HanjaMode {
         };
 
         commit_buf.push_str(hanja);
+        self.committed = true;
         self.state = None;
         if let Some(client) = self.client.take() {
             client.cancel();
@@ -254,6 +267,7 @@ impl HanjaMode {
     fn commit_selected(&mut self, commit_buf: &mut String) {
         if let Some(state) = self.state.take() {
             commit_buf.push_str(state.selected());
+            self.committed = true;
         }
 
         if let Some(client) = self.client.take() {
@@ -293,6 +307,7 @@ impl InputEngineMode for HanjaMode {
                 Some(index) => {
                     if let Some(hanja) = state.key_at(index) {
                         commit_buf.push_str(hanja);
+                        self.committed = true;
                     }
                     self.state = None;
                     if let Some(client) = self.client.take() {
@@ -369,6 +384,7 @@ impl InputEngineMode for HanjaMode {
                 Ok(Some(index)) => match state.and_then(|state| state.key_at(index)) {
                     Some(hanja) => {
                         commit_buf.push_str(hanja);
+                        self.committed = true;
                         ExitHandled(())
                     }
                     None => {

@@ -1,10 +1,12 @@
 //! Candidate list renderer for kime.
 //!
 //! This process draws candidates and reports mouse clicks. It deliberately does
-//! **not** read the keyboard: the input method owns it. On Wayland an input
-//! method holds an exclusive, seat wide `zwp_input_method_keyboard_grab_v2`, so
-//! key events never reach this window even when it has focus. kime decodes keys
-//! itself and drives this renderer over stdin.
+//! **not** read the keyboard: kime decodes candidate keys in the engine and
+//! drives this renderer over stdin, so selection works the same whichever
+//! frontend is in use. This window is an ordinary toplevel, so a compositor may
+//! still give it keyboard focus; on Wayland that deactivates the text input it
+//! serves. kime-wayland therefore draws the list itself as an input method popup
+//! where it can, and this window is the fallback.
 //!
 //! See `kime_engine_candidate::client` for the wire format.
 

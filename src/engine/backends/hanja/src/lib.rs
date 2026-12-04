@@ -60,6 +60,12 @@ impl CandidateState {
         self.entries[self.cursor].0
     }
 
+    /// The `(hanja, meaning)` pairs on the current page.
+    pub fn page_entries(&self) -> &'static [(&'static str, &'static str)] {
+        let start = self.page() * PAGE_SIZE;
+        &self.entries[start..start + self.page_len()]
+    }
+
     pub fn key_at(&self, index: usize) -> Option<&'static str> {
         self.entries.get(index).map(|(key, _)| *key)
     }
@@ -147,6 +153,9 @@ fn action_for(key: Key) -> Action {
 pub struct HanjaMode {
     state: Option<CandidateState>,
     client: Option<Client>,
+    /// The frontend draws the candidates itself from [`HanjaMode::candidates`],
+    /// so no `kime-candidate-window` process is spawned.
+    frontend_draws: bool,
 }
 
 impl Default for HanjaMode {
@@ -160,7 +169,19 @@ impl HanjaMode {
         Self {
             state: None,
             client: None,
+            frontend_draws: false,
         }
+    }
+
+    /// Let the frontend draw the candidate list instead of spawning
+    /// `kime-candidate-window`. Takes effect from the next session.
+    pub fn set_frontend_draws(&mut self, frontend_draws: bool) {
+        self.frontend_draws = frontend_draws;
+    }
+
+    /// The live candidate session, if any.
+    pub fn candidates(&self) -> Option<&CandidateState> {
+        self.state.as_ref()
     }
 
     pub fn set_key(&mut self, key: &str) -> bool {
@@ -171,6 +192,11 @@ impl HanjaMode {
         let Some(state) = CandidateState::new(entries) else {
             return false;
         };
+
+        if self.frontend_draws {
+            self.state = Some(state);
+            return true;
+        }
 
         match Client::new(entries) {
             Ok(client) => {

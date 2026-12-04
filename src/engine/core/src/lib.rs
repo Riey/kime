@@ -8,6 +8,8 @@ pub use config::{
     InputCategory, InputMode, LevelFilter, LogConfig, RawConfig,
 };
 pub use kime_engine_backend::{InputResult, Key, KeyCode, KeyMap, ModifierState};
+#[cfg(feature = "hanja")]
+pub use kime_engine_backend_hanja::{CandidateState, PAGE_SIZE as CANDIDATE_PAGE_SIZE};
 
 use config::{HotkeyBehavior, HotkeyResult};
 use os::{DefaultOsContext, OsContext};
@@ -59,6 +61,25 @@ impl InputEngine {
 
     pub fn category(&self) -> InputCategory {
         self.engine_impl.category
+    }
+
+    /// Declare that this frontend draws the hanja candidate list itself, from
+    /// [`InputEngine::candidates`], instead of the engine spawning
+    /// `kime-candidate-window`. Such a session never reports `NOT_READY`.
+    #[cfg(feature = "hanja")]
+    pub fn set_frontend_draws_candidates(&mut self, frontend_draws: bool) {
+        self.engine_impl
+            .hanja_mode
+            .set_frontend_draws(frontend_draws);
+    }
+
+    /// The candidate list of the active session, for frontends that draw it.
+    #[cfg(feature = "hanja")]
+    pub fn candidates(&self) -> Option<&CandidateState> {
+        match self.engine_impl.mode {
+            Some(InputMode::Hanja) => self.engine_impl.hanja_mode.candidates(),
+            _ => None,
+        }
     }
 
     pub fn update_layout_state(&mut self) -> std::io::Result<()> {

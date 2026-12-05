@@ -908,11 +908,6 @@ impl Dispatch<ZwpInputMethodV1, ()> for AppState {
                 // Fresh context: it shows no preedit yet.
                 state.last_preedit.clear();
                 state.engine.update_layout_state().ok();
-                if !state.engine_ready && state.engine.check_ready() {
-                    let ret = state.engine.end_ready();
-                    state.process_input_result_v1(ret);
-                    state.engine_ready = true;
-                }
 
                 // Grab keyboard
                 let keyboard = im_ctx.grab_keyboard(qh, ());
@@ -921,6 +916,15 @@ impl Dispatch<ZwpInputMethodV1, ()> for AppState {
                     im_state.im_ctx = Some(im_ctx);
                     im_state.keyboard = Some(keyboard);
                     im_state.grab_activate = true;
+                }
+
+                // The new context must be stored first: the text a candidate window
+                // produced while the context was gone would otherwise be committed
+                // into nothing and cleared.
+                if !state.engine_ready && state.engine.check_ready() {
+                    let ret = state.engine.end_ready();
+                    state.process_input_result_v1(ret);
+                    state.engine_ready = true;
                 }
             }
             zwp_input_method_v1::Event::Deactivate { context: im_ctx } => {
@@ -968,6 +972,16 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for AppState {
         match event {
             zwp_input_method_context_v1::Event::CommitState { serial } => {
                 state.serial = serial;
+            }
+            zwp_input_method_context_v1::Event::Reset => {
+                log::trace!("input_method_context_v1: Reset");
+                // The client already committed the preedit itself (e.g. Chromium on a mouse
+                // click), so discard it instead of committing it a second time.
+                if state.engine_ready {
+                    state.engine.reset();
+                }
+                // The client shows no preedit any more either.
+                state.last_preedit.clear();
             }
             _ => {}
         }

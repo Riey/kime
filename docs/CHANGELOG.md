@@ -7,6 +7,7 @@
 ### Improve
 
 * fix(wayland): picking a hanja from the candidate window now replaces the syllable on compositors that drive kime through input-method-v1 (KWin) — `한` → Hanja key → `韓` left `한`. The engine blocked for up to 200 ms polling the just-spawned candidate window before reporting `NOT_READY`, so the window took focus and the client committed its visible preedit before kime could clear it; `current_result()` now checks the window without blocking (focus-in `check_ready()` and `close()` keep the 200 ms grace). The v1 `Activate` handler also ran `end_ready()` before storing the new context, so the chosen hanja was cleared without being sent; the context is now stored first [#814](https://github.com/Riey/kime/issues/814) [#815](https://github.com/Riey/kime/pull/815)
+* fix(wayland): on compositors that drive kime through input-method-v1 (KWin), clicking elsewhere while a syllable is being composed no longer makes that syllable reappear at the new cursor position (`동해물과 백두산이` → click after `과` → `마` gave `동해물과이마 백두산이`) — the client commits the preedit itself and KWin forwards that as the context `reset` event, which kime ignored, so the engine kept the syllable and committed it again with the next key. kime now discards the engine state on `reset` [#812](https://github.com/Riey/kime/issues/812) [#813](https://github.com/Riey/kime/pull/813)
 * fix(e2e): locate cargo artifacts in meson build directory [#809](https://github.com/Riey/kime/pull/809)
 * fix(nix): resolve runtime wrappers and modernize expressions [#808](https://github.com/Riey/kime/pull/808)
 * fix(build): Cargo build artifacts are now written under Meson's build directory instead of the source tree — the `cargo build` invocation had no `--target-dir`/`--manifest-path` of its own, so it fell back to writing `target/` next to `Cargo.toml` regardless of where Meson's build directory was, which breaks out-of-tree builds (e.g. Gentoo's sandboxed, separate `WORKDIR`). `cargo` is now passed an explicit `--target-dir` under `meson.current_build_dir()` and `--manifest-path` pointing at the source tree's `Cargo.toml`
@@ -79,6 +80,8 @@
 * Fix kime-wayland crash on KDE Plasma 6.5.5 by handling KeyState::Repeated
 * Fix indicator tray icon not showing/updating on KDE with tokio async I/O (ksni 0.3.3)
 * Rewrite kime-wayland for wayland-rs 0.31 API (Dispatch trait pattern)
+* Fix kime-wayland failing on KDE Wayland when the XDG autostart daemon starts before KWin launches kime as the virtual keyboard: a daemon launched with `WAYLAND_SOCKET` now takes over the running one, and only `kime-wayland` inherits that socket
+* Fix `kime-xdg-autostart` passing a literal `#@` to `kime` instead of its arguments [#629](https://github.com/Riey/kime/629)
 * fix(xim): degrade gracefully when the preedit font is missing instead of panicking [#706](https://github.com/Riey/kime/issues/706)
 * feat(engine): add `SuperL`/`SuperR` keycodes so Right-Super can be bound as a hotkey [#640](https://github.com/Riey/kime/issues/640)
 * fix(hangul): enable `ComposeJongseongSsang` by default for sebeolsik-3sin-p2 (ㄲ 받침) [#646](https://github.com/Riey/kime/issues/646)

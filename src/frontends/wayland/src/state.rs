@@ -960,6 +960,8 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for AppState {
                 if state.engine_ready {
                     state.engine.reset();
                 }
+                // The client shows no preedit any more either.
+                state.last_preedit.clear();
             }
             _ => {}
         }

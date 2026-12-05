@@ -40,6 +40,8 @@ pub enum HotkeyBehavior {
     Toggle(InputCategory, InputCategory),
     Mode(InputMode),
     Commit,
+    /// Leave the current mode without committing what it holds.
+    Cancel,
     Ignore,
 }
 
@@ -176,6 +178,7 @@ impl Default for EngineConfig {
             },
             mode_hotkeys: btreemap! {
                 InputMode::Hanja => btreemap! {
+                    Key::normal(KeyCode::Esc) => Hotkey::new(HotkeyBehavior::Cancel, HotkeyResult::ConsumeIfProcessed),
                     Key::normal(KeyCode::Enter) => Hotkey::new(HotkeyBehavior::Commit, HotkeyResult::ConsumeIfProcessed),
                     Key::normal(KeyCode::Tab) => Hotkey::new(HotkeyBehavior::Commit, HotkeyResult::ConsumeIfProcessed),
                 },

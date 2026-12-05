@@ -8,6 +8,8 @@ pub use config::{
     InputCategory, InputMode, LevelFilter, LogConfig, RawConfig,
 };
 pub use kime_engine_backend::{InputResult, Key, KeyCode, KeyMap, ModifierState};
+#[cfg(feature = "hanja")]
+pub use kime_engine_backend_hanja::{CandidateState, PAGE_SIZE as CANDIDATE_PAGE_SIZE};
 
 use config::{HotkeyBehavior, HotkeyResult};
 use os::{DefaultOsContext, OsContext};
@@ -46,6 +48,13 @@ impl InputEngine {
     }
 
     pub fn set_input_category(&mut self, category: InputCategory) {
+        // A hanja session only commits on an explicit pick: drop it so the
+        // syllable it was converting is committed instead of the highlight.
+        #[cfg(feature = "hanja")]
+        if self.engine_impl.mode == Some(InputMode::Hanja) {
+            self.engine_impl.leave_mode();
+        }
+
         // Reset previous engine
         self.engine_impl.clear_preedit(&mut self.commit_buf);
         self.engine_impl.leave_mode();
@@ -59,6 +68,50 @@ impl InputEngine {
 
     pub fn category(&self) -> InputCategory {
         self.engine_impl.category
+    }
+
+    /// Declare that this frontend draws the hanja candidate list itself, from
+    /// [`InputEngine::candidates`], instead of the engine spawning
+    /// `kime-candidate-window`. Such a session never reports `NOT_READY`.
+    #[cfg(feature = "hanja")]
+    pub fn set_frontend_draws_candidates(&mut self, frontend_draws: bool) {
+        self.engine_impl
+            .hanja_mode
+            .set_frontend_draws(frontend_draws);
+    }
+
+    /// Pick the candidate at absolute `index` (a click on the list drawn by
+    /// the frontend), committing it and ending the session.
+    #[cfg(feature = "hanja")]
+    pub fn select_candidate(&mut self, index: usize) -> InputResult {
+        if self.engine_impl.mode == Some(InputMode::Hanja)
+            && self
+                .engine_impl
+                .hanja_mode
+                .select(index, &mut self.commit_buf)
+        {
+            self.engine_impl.leave_mode();
+        }
+        self.current_result()
+    }
+
+    /// Page the candidate list by `delta` pages (the scroll wheel over the list
+    /// drawn by the frontend).
+    #[cfg(feature = "hanja")]
+    pub fn move_candidate_page(&mut self, delta: isize) -> InputResult {
+        if self.engine_impl.mode == Some(InputMode::Hanja) {
+            self.engine_impl.hanja_mode.move_page(delta);
+        }
+        self.current_result()
+    }
+
+    /// The candidate list of the active session, for frontends that draw it.
+    #[cfg(feature = "hanja")]
+    pub fn candidates(&self) -> Option<&CandidateState> {
+        match self.engine_impl.mode {
+            Some(InputMode::Hanja) => self.engine_impl.hanja_mode.candidates(),
+            _ => None,
+        }
     }
 
     pub fn update_layout_state(&mut self) -> std::io::Result<()> {
@@ -136,6 +189,12 @@ impl InputEngine {
                 }
                 HotkeyBehavior::Mode(mode) => {
                     processed = self.set_input_mode(mode);
+                }
+                HotkeyBehavior::Cancel => {
+                    if self.engine_impl.mode.is_some() {
+                        self.engine_impl.leave_mode();
+                        processed = true;
+                    }
                 }
                 HotkeyBehavior::Commit => {
                     if self.engine_impl.has_preedit() {
@@ -244,6 +303,16 @@ impl InputEngine {
         self.current_result()
     }
 
+    /// fd that becomes readable when a pending mode finishes out of band, such
+    /// as the hanja candidate window reporting a mouse click.
+    ///
+    /// Frontends with an event loop should register this rather than waiting for
+    /// a focus change, which is not a reliable signal on Wayland.
+    #[inline]
+    pub fn ready_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.engine_impl.ready_fd()
+    }
+
     fn current_result(&mut self) -> InputResult {
         let mut ret = InputResult::empty();
         if self.engine_impl.has_preedit() {
@@ -298,11 +367,18 @@ impl EngineImpl {
     /// closes it (`Client::close` kills and reaps), so dropping the mode
     /// alone orphans the popup — it stays on screen and later turns into a
     /// defunct process.
+    /// Leave the current mode without committing anything it holds.
     fn leave_mode(&mut self) {
         match self.mode.take() {
             #[cfg(feature = "hanja")]
             Some(InputMode::Hanja) => {
                 self.hanja_mode.reset();
+                // The hangul syllable stays composed under a hanja session
+                // and is used up only if a hanja replaced it; otherwise
+                // composition carries on from it (가, hanja, Esc, ㄱ → 각).
+                if self.hanja_mode.take_committed() {
+                    self.hangul_engine.reset();
+                }
             }
             #[cfg(feature = "math")]
             Some(InputMode::Math) => {
@@ -335,7 +411,6 @@ impl EngineImpl {
                     preedit_buf.clear();
                     self.hangul_engine.preedit_str(preedit_buf);
                     if self.hanja_mode.set_key(preedit_buf) {
-                        self.hangul_engine.reset();
                         self.mode = Some(InputMode::Hanja);
                         true
                     } else {
@@ -355,13 +430,11 @@ macro_rules! do_mode {
                 return ret;
             }
             InputEngineModeResult::ExitHandled(ret) => {
-                $self.$field.reset();
-                $self.mode = None;
+                $self.leave_mode();
                 return ret;
             }
             InputEngineModeResult::Exit => {
-                $self.$field.reset();
-                $self.mode = None;
+                $self.leave_mode();
             }
         }
     };
@@ -433,6 +506,14 @@ impl EngineImpl {
     pub fn end_ready(&mut self, commit_buf: &mut String) {
         do_mode!(@ret self, end_ready(commit_buf,));
     }
+
+    pub fn ready_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        match self.mode {
+            #[cfg(feature = "hanja")]
+            Some(InputMode::Hanja) => self.hanja_mode.ready_fd(),
+            _ => None,
+        }
+    }
 }
 
 impl InputEngineBackend for EngineImpl {
@@ -478,7 +559,10 @@ impl InputEngineBackend for EngineImpl {
     }
 
     fn reset(&mut self) {
-        connect!(@ret self, reset());
+        // Not `connect!`: a hanja session keeps the hangul syllable it is
+        // converting, which a reset must clear too.
+        self.leave_mode();
+        do_engine!(self, reset())
     }
 
     fn has_preedit(&self) -> bool {

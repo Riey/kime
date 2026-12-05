@@ -1,10 +1,10 @@
 use std::error::Error;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use kime_engine_core::{
-    load_engine_config_from_config_dir, Config, InputEngine, InputResult, Key, KeyCode,
-    ModifierState,
+    load_engine_config_from_config_dir, CandidateState, Config, InputEngine, InputResult, Key,
+    KeyCode, ModifierState, CANDIDATE_PAGE_SIZE,
 };
 
 use mio::{unix::SourceFd, Events as MioEvents, Interest, Poll, Token};
@@ -13,9 +13,15 @@ use timerfd_mio::TimerFd;
 use wayland_client::{
     delegate_noop, event_created_child,
     protocol::{
+        wl_buffer::{self, WlBuffer},
+        wl_compositor::WlCompositor,
         wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
+        wl_pointer::{self, ButtonState, WlPointer},
         wl_registry::{self, WlRegistry},
         wl_seat::{self, WlSeat},
+        wl_shm::{Format as ShmFormat, WlShm},
+        wl_shm_pool::WlShmPool,
+        wl_surface::{self, WlSurface},
     },
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
@@ -24,6 +30,12 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2::{self, ZwpInputMethodKeyboardGrabV2},
     zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
     zwp_input_method_v2::{self, ZwpInputMethodV2},
+    zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+};
+
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{Shape as CursorShape, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
 };
 
 use wayland_protocols::wp::input_method::zv1::client::{
@@ -36,6 +48,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
+use crate::popup::{image_to_memfd, row_at, CandidateRenderer};
 use crate::{PressState, RepeatInfo};
 
 use xkbcommon::xkb::{
@@ -45,12 +58,50 @@ use xkbcommon::xkb::{
 
 const ZWP_TEXT_INPUT_V1_PREEDIT_STYLE_UNDERLINE: u32 = 5;
 
+const POLL_WAYLAND: Token = Token(0);
+const POLL_TIMER: Token = Token(1);
+/// The hanja candidate window's reply pipe. Without this the only thing that can
+/// notice a mouse selection is a focus change, which no part of the input method
+/// protocol promises to deliver.
+const POLL_CANDIDATE: Token = Token(2);
+
+/// `BTN_LEFT` from linux/input-event-codes.h.
+const BTN_LEFT: u32 = 0x110;
+/// Scroll distance, in `wl_pointer.axis` units, that pages the candidate list
+/// once. One wheel notch is 10 on most compositors; touchpads add up smaller
+/// steps.
+const SCROLL_PER_PAGE: f64 = 10.0;
+
 /// Registry state for binding globals
 struct Globals {
     seat: Option<WlSeat>,
     im_manager_v2: Option<ZwpInputMethodManagerV2>,
     vk_manager: Option<ZwpVirtualKeyboardManagerV1>,
     im_v1: Option<ZwpInputMethodV1>,
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    cursor_shape: Option<WpCursorShapeManagerV1>,
+}
+
+/// The hanja candidate list shown as an input method popup (v2 only).
+struct CandidatePopup {
+    surface: WlSurface,
+    popup: ZwpInputPopupSurfaceV2,
+    /// From `wl_surface.preferred_buffer_scale`.
+    scale: i32,
+    /// What is on screen, to skip redundant redraws.
+    drawn: Option<(CandidateState, i32, Option<usize>, Option<usize>)>,
+    /// Page row the left button went down on; it picks only if released there.
+    pressed: Option<usize>,
+    /// Row extents of what is on screen, in buffer pixels.
+    rows: Vec<(f32, f32)>,
+}
+
+impl Drop for CandidatePopup {
+    fn drop(&mut self) {
+        self.popup.destroy();
+        self.surface.destroy();
+    }
 }
 
 /// Input method v2 state
@@ -114,6 +165,19 @@ pub struct AppState {
     /// since the client drops its preedit with the old context.
     last_preedit: String,
     should_exit: bool,
+    /// The engine's candidate pipe we are watching, paired with our own `dup` of
+    /// it that is actually registered with the poller.
+    candidate: Option<(RawFd, OwnedFd)>,
+    /// Set when the frontend draws the candidate list itself (input method v2).
+    renderer: Option<CandidateRenderer>,
+    popup: Option<CandidatePopup>,
+    qh: Option<QueueHandle<Self>>,
+    pointer: Option<WlPointer>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    /// Surface-local height of the pointer while it is over the popup.
+    pointer_y: Option<f64>,
+    /// Scroll not yet turned into a page move.
+    scroll: f64,
 
     // Wayland state
     globals: Globals,
@@ -132,6 +196,14 @@ impl AppState {
             mod_state: ModifierState::empty(),
             numlock: false,
             engine_ready: true,
+            candidate: None,
+            renderer: None,
+            popup: None,
+            qh: None,
+            pointer: None,
+            cursor_shape_device: None,
+            pointer_y: None,
+            scroll: 0.0,
             serial: 0,
             timer,
             // For v1, provide default repeat info since older protocols might not provide it
@@ -150,6 +222,9 @@ impl AppState {
                 im_manager_v2: None,
                 vk_manager: None,
                 im_v1: None,
+                compositor: None,
+                shm: None,
+                cursor_shape: None,
             },
             im_v2: None,
             im_v1: None,
@@ -191,6 +266,23 @@ impl AppState {
         let grab = im.grab_keyboard(qh, ());
         let vk = vk_manager.create_virtual_keyboard(seat, qh, ());
 
+        // Draw the candidate list as a popup surface: unlike the
+        // kime-candidate-window toplevel it never takes focus, so it cannot
+        // deactivate the text input it belongs to.
+        if self.globals.compositor.is_some() && self.globals.shm.is_some() {
+            let (font, index) = self.config.candidate_font.clone();
+            match CandidateRenderer::new(font, index) {
+                Some(renderer) => {
+                    self.renderer = Some(renderer);
+                    self.qh = Some(qh.clone());
+                    self.engine.set_frontend_draws_candidates(true);
+                }
+                None => log::warn!(
+                    "candidate_font could not be loaded; falling back to kime-candidate-window"
+                ),
+            }
+        }
+
         self.im_v2 = Some(InputMethodV2State {
             im,
             grab,
@@ -227,7 +319,6 @@ impl AppState {
         let mut poll = Poll::new().expect("Initialize epoll()");
         let registry = poll.registry();
 
-        const POLL_WAYLAND: Token = Token(0);
         registry
             .register(
                 &mut SourceFd(&conn.as_fd().as_raw_fd()),
@@ -236,7 +327,6 @@ impl AppState {
             )
             .expect("Register wayland socket to the epoll()");
 
-        const POLL_TIMER: Token = Token(1);
         registry
             .register(&mut self.timer, POLL_TIMER, Interest::READABLE)
             .expect("Register timer to the epoll()");
@@ -302,9 +392,216 @@ impl AppState {
                             return;
                         }
                     }
-                    _ => unreachable!(),
+                    POLL_CANDIDATE => self.handle_candidate_ev(poll.registry()),
+                    token => log::warn!("Unexpected poll token: {:?}", token),
                 }
             }
+
+            self.sync_candidate_registration(poll.registry());
+            self.update_candidate_popup();
+        }
+    }
+
+    /// Show, redraw or hide the candidate popup to match the engine.
+    fn update_candidate_popup(&mut self) {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let wanted = self.engine.candidates().copied();
+
+        let Some(candidates) = wanted else {
+            self.popup = None;
+            return;
+        };
+
+        let (Some(im), Some(compositor), Some(shm), Some(qh)) = (
+            self.im_v2.as_ref(),
+            self.globals.compositor.as_ref(),
+            self.globals.shm.as_ref(),
+            self.qh.as_ref(),
+        ) else {
+            return;
+        };
+
+        let popup = self.popup.get_or_insert_with(|| {
+            let surface = compositor.create_surface(qh, ());
+            let popup = im.im.get_input_popup_surface(&surface, qh, ());
+            CandidatePopup {
+                surface,
+                popup,
+                scale: 1,
+                drawn: None,
+                pressed: None,
+                rows: Vec::new(),
+            }
+        });
+
+        let hover = self
+            .pointer_y
+            .and_then(|y| row_at(&popup.rows, (y * popup.scale as f64) as f32));
+        let drawn = Some((candidates, popup.scale, hover, popup.pressed));
+        if popup.drawn == drawn {
+            return;
+        }
+
+        let image = renderer.render(&candidates, popup.scale, hover, popup.pressed);
+        let size = (image.width * image.height * 4) as i32;
+        let file = match image_to_memfd(&image) {
+            Ok(file) => file,
+            Err(e) => {
+                log::error!("Failed to allocate candidate popup buffer: {}", e);
+                return;
+            }
+        };
+        let pool = shm.create_pool(file.as_fd(), size, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            image.width as i32,
+            image.height as i32,
+            image.width as i32 * 4,
+            ShmFormat::Argb8888,
+            qh,
+            (),
+        );
+        pool.destroy();
+
+        popup.surface.set_buffer_scale(popup.scale);
+        popup.surface.attach(Some(&buffer), 0, 0);
+        popup
+            .surface
+            .damage_buffer(0, 0, image.width as i32, image.height as i32);
+        popup.surface.commit();
+        popup.drawn = drawn;
+        popup.rows = image.rows;
+    }
+
+    /// The page row under the pointer, if it is over one.
+    fn pointer_row(&self) -> Option<usize> {
+        let (y, popup) = (self.pointer_y?, self.popup.as_ref()?);
+        row_at(&popup.rows, (y * popup.scale as f64) as f32)
+    }
+
+    /// Left button down: arm the row under the pointer, like a button.
+    fn press_popup(&mut self) {
+        let row = self.pointer_row();
+        if let Some(popup) = self.popup.as_mut() {
+            popup.pressed = row;
+        }
+    }
+
+    /// Left button up: pick the armed row if the pointer is still on it, so
+    /// dragging off a row cancels the click.
+    fn release_popup(&mut self) {
+        let row = self.pointer_row();
+        let Some(pressed) = self.popup.as_mut().and_then(|p| p.pressed.take()) else {
+            return;
+        };
+        let Some(candidates) = self.engine.candidates().copied() else {
+            return;
+        };
+        if row != Some(pressed) {
+            return;
+        }
+        let index = candidates.page() * CANDIDATE_PAGE_SIZE + pressed;
+        let ret = self.engine.select_candidate(index);
+        self.process_input_result_v2(ret);
+    }
+
+    /// Scrolling over the popup pages the candidate list.
+    fn scroll_popup(&mut self, value: f64) {
+        if self.pointer_y.is_none() {
+            return;
+        }
+        // The armed row would point at a different candidate on another page.
+        if let Some(popup) = self.popup.as_mut() {
+            popup.pressed = None;
+        }
+        // Reverse direction resets, so a flick back does not have to undo the
+        // remainder of the other way first.
+        if self.scroll.signum() != value.signum() {
+            self.scroll = 0.0;
+        }
+        self.scroll += value;
+        while self.scroll.abs() >= SCROLL_PER_PAGE {
+            let delta = self.scroll.signum();
+            self.scroll -= delta * SCROLL_PER_PAGE;
+            let ret = self.engine.move_candidate_page(delta as isize);
+            self.process_input_result_v2(ret);
+        }
+    }
+
+    /// Keep the poller watching the candidate window for exactly as long as the
+    /// engine is waiting on it.
+    ///
+    /// We watch our own `dup` of the engine's pipe rather than the engine's fd.
+    /// The engine closes its copy as soon as the session ends, which would leave
+    /// us deregistering a dead fd -- and a recycled fd number could see us watch,
+    /// or cancel, something else entirely.
+    fn sync_candidate_registration(&mut self, registry: &mio::Registry) {
+        let wanted = if self.engine_ready {
+            None
+        } else {
+            self.engine.ready_fd()
+        };
+
+        if wanted == self.candidate.as_ref().map(|(source, _)| *source) {
+            return;
+        }
+
+        self.deregister_candidate(registry);
+
+        let Some(source) = wanted else {
+            return;
+        };
+
+        // SAFETY: `source` is the engine's live pipe; it stays open until the
+        // engine ends the session, which cannot happen before this returns.
+        let owned = unsafe {
+            let fd = libc::dup(source);
+            if fd < 0 {
+                log::error!(
+                    "Failed to dup candidate window fd: {}",
+                    std::io::Error::last_os_error()
+                );
+                return;
+            }
+            OwnedFd::from_raw_fd(fd)
+        };
+
+        match registry.register(
+            &mut SourceFd(&owned.as_raw_fd()),
+            POLL_CANDIDATE,
+            Interest::READABLE,
+        ) {
+            Ok(()) => self.candidate = Some((source, owned)),
+            Err(e) => log::error!("Failed to register candidate window: {}", e),
+        }
+    }
+
+    fn deregister_candidate(&mut self, registry: &mio::Registry) {
+        if let Some((_, owned)) = self.candidate.take() {
+            if let Err(e) = registry.deregister(&mut SourceFd(&owned.as_raw_fd())) {
+                log::warn!("Failed to deregister candidate window: {}", e);
+            }
+        }
+    }
+
+    /// The candidate window answered, so collect the result without waiting for
+    /// a focus change.
+    fn handle_candidate_ev(&mut self, registry: &mio::Registry) {
+        // Stop watching before the engine drops its end of the pipe.
+        self.deregister_candidate(registry);
+
+        if self.engine_ready || !self.engine.check_ready() {
+            return;
+        }
+
+        let ret = self.engine.end_ready();
+
+        if self.im_v2.is_some() {
+            self.process_input_result_v2(ret);
+        } else {
+            self.process_input_result_v1(ret);
         }
     }
 
@@ -407,9 +704,10 @@ impl AppState {
     }
 
     fn process_input_result_v2(&mut self, ret: InputResult) -> bool {
-        if ret.contains(InputResult::NOT_READY) {
-            self.engine_ready = false;
-        }
+        // Track readiness in both directions, as the XIM frontend does. Only
+        // ever clearing this left it stuck false after an aborted candidate
+        // session, which in turn made every later Deactivate skip its reset.
+        self.engine_ready = !ret.contains(InputResult::NOT_READY);
 
         if ret.contains(InputResult::LANGUAGE_CHANGED) {
             self.engine.update_layout_state().ok();
@@ -477,9 +775,7 @@ impl AppState {
     }
 
     fn process_input_result_v1(&mut self, ret: InputResult) -> bool {
-        if ret.contains(InputResult::NOT_READY) {
-            self.engine_ready = false;
-        }
+        self.engine_ready = !ret.contains(InputResult::NOT_READY);
 
         if ret.contains(InputResult::LANGUAGE_CHANGED) {
             self.engine.update_layout_state().ok();
@@ -616,6 +912,21 @@ impl Dispatch<WlRegistry, ()> for AppState {
                     );
                     state.globals.vk_manager = Some(mgr);
                 }
+                "wl_compositor" => {
+                    // v6 for wl_surface.preferred_buffer_scale.
+                    let compositor =
+                        registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ());
+                    state.globals.compositor = Some(compositor);
+                }
+                "wp_cursor_shape_manager_v1" => {
+                    let manager =
+                        registry.bind::<WpCursorShapeManagerV1, _, _>(name, version.min(1), qh, ());
+                    state.globals.cursor_shape = Some(manager);
+                }
+                "wl_shm" => {
+                    let shm = registry.bind::<WlShm, _, _>(name, version.min(1), qh, ());
+                    state.globals.shm = Some(shm);
+                }
                 "zwp_input_method_v1" => {
                     log::debug!("Binding zwp_input_method_v1");
                     let im = registry.bind::<ZwpInputMethodV1, _, _>(name, version.min(1), qh, ());
@@ -630,18 +941,142 @@ impl Dispatch<WlRegistry, ()> for AppState {
 // Seat dispatch (no-op, just need to bind)
 impl Dispatch<WlSeat, ()> for AppState {
     fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        // The pointer only ever reports on our own surfaces, i.e. the
+        // candidate popup, so taking it does not interfere with other clients.
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            let has_pointer = caps.contains(wl_seat::Capability::Pointer);
+            if has_pointer && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            } else if !has_pointer {
+                if let Some(device) = state.cursor_shape_device.take() {
+                    device.destroy();
+                }
+                if let Some(pointer) = state.pointer.take() {
+                    pointer.release();
+                }
+                state.pointer_y = None;
+            }
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        pointer: &WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_y,
+                ..
+            } => {
+                let on_popup = state.popup.as_ref().is_some_and(|p| p.surface == surface);
+                state.pointer_y = on_popup.then_some(surface_y);
+                state.scroll = 0.0;
+                if !on_popup {
+                    return;
+                }
+                // Without this the cursor over the popup is whatever the
+                // compositor left there, possibly nothing at all.
+                if state.cursor_shape_device.is_none() {
+                    if let Some(manager) = state.globals.cursor_shape.as_ref() {
+                        state.cursor_shape_device = Some(manager.get_pointer(pointer, qh, ()));
+                    }
+                }
+                if let Some(device) = state.cursor_shape_device.as_ref() {
+                    device.set_shape(serial, CursorShape::Default);
+                }
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_y = None;
+                if let Some(popup) = state.popup.as_mut() {
+                    popup.pressed = None;
+                }
+            }
+            wl_pointer::Event::Motion { surface_y, .. } => {
+                if state.pointer_y.is_some() {
+                    state.pointer_y = Some(surface_y);
+                }
+            }
+            wl_pointer::Event::Button {
+                button: BTN_LEFT,
+                state: WEnum::Value(button_state),
+                ..
+            } => match button_state {
+                ButtonState::Pressed => state.press_popup(),
+                ButtonState::Released => state.release_popup(),
+                _ => {}
+            },
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => state.scroll_popup(value),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(AppState: ignore WpCursorShapeManagerV1);
+delegate_noop!(AppState: ignore WpCursorShapeDeviceV1);
+
+// Input method manager v2 dispatch (no events)
+delegate_noop!(AppState: ignore ZwpInputMethodManagerV2);
+delegate_noop!(AppState: ignore WlCompositor);
+delegate_noop!(AppState: ignore WlShm);
+delegate_noop!(AppState: ignore WlShmPool);
+// The compositor positions the popup; the text input rectangle is not needed.
+delegate_noop!(AppState: ignore ZwpInputPopupSurfaceV2);
+
+impl Dispatch<WlBuffer, ()> for AppState {
+    fn event(
         _state: &mut Self,
-        _seat: &WlSeat,
-        _event: wl_seat::Event,
+        buffer: &WlBuffer,
+        event: wl_buffer::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        // Each frame gets its own buffer; free it once the compositor is done.
+        if let wl_buffer::Event::Release = event {
+            buffer.destroy();
+        }
     }
 }
 
-// Input method manager v2 dispatch (no events)
-delegate_noop!(AppState: ignore ZwpInputMethodManagerV2);
+impl Dispatch<WlSurface, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        surface: &WlSurface,
+        event: wl_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event {
+            if let Some(popup) = state.popup.as_mut().filter(|p| &p.surface == surface) {
+                // `drawn` no longer matches, so the next update redraws.
+                popup.scale = factor.max(1);
+            }
+        }
+    }
+}
 delegate_noop!(AppState: ignore ZwpVirtualKeyboardManagerV1);
 delegate_noop!(AppState: ignore ZwpVirtualKeyboardV1);
 
@@ -690,10 +1125,13 @@ impl Dispatch<ZwpInputMethodV2, ()> for AppState {
                     // sent to the previous one may suppress the next preedit.
                     state.last_preedit.clear();
                     state.engine.update_layout_state().ok();
+                    // Belt and braces: POLL_CANDIDATE normally gets here first,
+                    // but keep honouring a focus edge for compositors that
+                    // deliver one. `process_input_result_v2` updates
+                    // `engine_ready`.
                     if !state.engine_ready && state.engine.check_ready() {
                         let ret = state.engine.end_ready();
                         state.process_input_result_v2(ret);
-                        state.engine_ready = true;
                     }
                     if let Some(ref mut im_state) = state.im_v2 {
                         im_state.grab_activate = true;
@@ -895,7 +1333,6 @@ impl Dispatch<ZwpInputMethodV1, ()> for AppState {
                 if !state.engine_ready && state.engine.check_ready() {
                     let ret = state.engine.end_ready();
                     state.process_input_result_v1(ret);
-                    state.engine_ready = true;
                 }
 
                 // Grab keyboard

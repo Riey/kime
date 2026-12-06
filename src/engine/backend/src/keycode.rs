@@ -217,6 +217,8 @@ impl KeyCode {
             22 => Some(Self::Backspace),
             65 => Some(Self::Space),
             36 => Some(Self::Enter),
+            // Keypad Enter (evdev KEY_KPENTER 96 + 8) acts as Enter
+            104 => Some(Self::Enter),
             23 => Some(Self::Tab),
             37 => Some(Self::ControlL),
             105 => Some(Self::ControlR),
@@ -437,4 +439,16 @@ fn hangul_hanja_keys() {
     assert_eq!(KeyCode::from_hardware_code(121, false), None);
     assert_eq!(KeyCode::from_hardware_code(122, false), None);
     assert_eq!(KeyCode::from_hardware_code(123, false), None);
+}
+
+#[test]
+fn keypad_enter_is_enter() {
+    // X11 hardware keycodes: Return (36) and KP_Enter (104, evdev 96 + 8).
+    // KP_Enter must reach the engine like Return so the preedit is committed
+    // before the key is passed on.
+    assert_eq!(KeyCode::from_hardware_code(36, false), Some(KeyCode::Enter));
+    assert_eq!(
+        KeyCode::from_hardware_code(104, false),
+        Some(KeyCode::Enter)
+    );
 }

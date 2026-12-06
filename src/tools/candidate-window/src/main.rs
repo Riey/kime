@@ -160,14 +160,15 @@ fn main() -> io::Result<()> {
             ..Default::default()
         },
         Box::new(|cc| {
-            let config = kime_engine_core::load_engine_config_from_config_dir().unwrap_or_default();
-            let (font_bytes, _index) = config.candidate_font;
+            let mut config =
+                kime_engine_core::load_engine_config_from_config_dir().unwrap_or_default();
+            let (font_bytes, _index) = config.candidate_font.take();
             let mut font_data = BTreeMap::<_, Arc<egui::FontData>>::new();
             let mut families = BTreeMap::new();
 
             font_data.insert(
                 "Font".to_string(),
-                Arc::new(egui::FontData::from_owned(font_bytes.to_vec())),
+                Arc::new(egui::FontData::from_owned(font_bytes)),
             );
 
             families.insert(egui::FontFamily::Proportional, vec!["Font".to_string()]);

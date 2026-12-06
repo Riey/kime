@@ -179,7 +179,7 @@ pub unsafe extern "C" fn kime_config_delete(config: *mut Config) {
 /// font_data only valid while config is live
 #[no_mangle]
 pub extern "C" fn kime_config_candidate_font(config: &Config) -> FontData {
-    let (ref font, index) = config.candidate_font;
+    let (font, index) = config.candidate_font.get();
 
     FontData {
         font_data: RustSlice::new(font),
@@ -192,7 +192,8 @@ pub extern "C" fn kime_config_candidate_font(config: &Config) -> FontData {
 /// font_data only valid while config is live
 #[no_mangle]
 pub extern "C" fn kime_config_xim_preedit_font(config: &Config) -> FontData {
-    let (ref font, index, size) = config.xim_preedit_font;
+    let (font, index) = config.xim_preedit_font.get();
+    let size = config.xim_preedit_font_size;
 
     FontData {
         font_data: RustSlice::new(font),

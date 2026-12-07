@@ -146,6 +146,11 @@ pub enum KeyCode {
     F10,
     F11,
     F12,
+    NumPlus,
+    NumMinus,
+    NumMultiply,
+    NumDivide,
+    NumPeriod,
 }
 
 impl KeyCode {
@@ -257,6 +262,27 @@ impl KeyCode {
 
             95 => Some(Self::F11),
             96 => Some(Self::F12),
+
+            // Keys that type a character but no layout uses: mapping them makes
+            // the engine commit the preedit before the key reaches the client.
+            86 => Some(Self::NumPlus),
+            82 => Some(Self::NumMinus),
+            63 => Some(Self::NumMultiply),
+            106 => Some(Self::NumDivide),
+            91 if numlock => Some(Self::NumPeriod),
+
+            // With NumLock off the keypad keys are navigation keys: map them to
+            // the main ones so they commit the preedit the same way.
+            79 => Some(Self::Home),
+            80 => Some(Self::Up),
+            81 => Some(Self::PageUp),
+            83 => Some(Self::Left),
+            85 => Some(Self::Right),
+            87 => Some(Self::End),
+            88 => Some(Self::Down),
+            89 => Some(Self::PageDown),
+            90 => Some(Self::Insert),
+            91 => Some(Self::Delete),
 
             _ => None,
         }

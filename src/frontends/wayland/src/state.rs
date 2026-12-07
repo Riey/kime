@@ -864,7 +864,9 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for AppState {
                 if mods_depressed & 0x40 != 0 {
                     state.mod_state |= ModifierState::SUPER;
                 }
-                state.numlock = mods_depressed & 0x10 != 0;
+                // NumLock (Mod2) is usually locked, not held: use the effective
+                // state, as xkb does when it picks the keypad keysyms.
+                state.numlock = (mods_depressed | mods_latched | mods_locked) & 0x10 != 0;
 
                 if let Some(ref im_state) = state.im_v2 {
                     im_state.vk_modifiers(mods_depressed, mods_latched, mods_locked, group);
@@ -1104,7 +1106,9 @@ impl Dispatch<WlKeyboard, ()> for AppState {
                 if mods_depressed & 0x40 != 0 {
                     state.mod_state |= ModifierState::SUPER;
                 }
-                state.numlock = mods_depressed & 0x10 != 0;
+                // NumLock (Mod2) is usually locked, not held: use the effective
+                // state, as xkb does when it picks the keypad keysyms.
+                state.numlock = (mods_depressed | mods_latched | mods_locked) & 0x10 != 0;
 
                 state.modifiers_v1(mods_depressed, mods_latched, mods_locked, group);
             }

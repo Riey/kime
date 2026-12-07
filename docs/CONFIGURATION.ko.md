@@ -103,6 +103,8 @@ indicator에서 사용할 아이콘의 색을 정합니다
 
 * 숫자: `1`-`9`, `0`
 * 숫자패드 숫자(NumLock 켜짐): `N1`-`N9`, `N0`
+* 숫자패드 연산자: `NumPlus`, `NumMinus`, `NumMultiply`, `NumDivide`,
+  `NumPeriod`(NumLock 켜짐)
 * 로마자: `A`-`Z`
 * `Minus`, `Equal`, `Backslash`, `Grave`, `OpenBracket`, `CloseBracket`,
   `Space`, `Comma`, `Period`, `SemiColon`, `Quote`, `Slash`
@@ -110,6 +112,9 @@ indicator에서 사용할 아이콘의 색을 정합니다
   `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`, `Muhenkan`,
   `Henkan`, `AltL`, `AltR`, `SuperL`, `SuperR`, `Hangul`, `HangulHanja`
 * 방향키: `Left`, `Right`, `Up`, `Down`
+
+NumLock이 꺼져 있으면 숫자패드의 이동 키는 본체 키(`Home`, `End`, `PageUp`,
+`PageDown`, `Insert`, `Delete`, 방향키)와 같은 이름으로 인식됩니다.
 * 기능키: `F1`-`F12`
 
 `Shift`는 좌우 구분이 없는 단일 키 이름이고 Ctrl, Alt, Super는

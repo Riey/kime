@@ -102,6 +102,8 @@ Available key names:
 
 * digits: `1`-`9`, `0`
 * numpad digits (NumLock on): `N1`-`N9`, `N0`
+* numpad operators: `NumPlus`, `NumMinus`, `NumMultiply`, `NumDivide`, and
+  `NumPeriod` (NumLock on)
 * letters: `A`-`Z`
 * `Minus`, `Equal`, `Backslash`, `Grave`, `OpenBracket`, `CloseBracket`,
   `Space`, `Comma`, `Period`, `SemiColon`, `Quote`, `Slash`
@@ -109,6 +111,9 @@ Available key names:
   `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`, `Muhenkan`,
   `Henkan`, `AltL`, `AltR`, `SuperL`, `SuperR`, `Hangul`, `HangulHanja`
 * arrow keys: `Left`, `Right`, `Up`, `Down`
+
+With NumLock off the keypad navigation keys match the main ones (`Home`,
+`End`, `PageUp`, `PageDown`, `Insert`, `Delete` and the arrow keys).
 * function keys: `F1`-`F12`
 
 Note that `Shift` is a single key name without left/right variants while

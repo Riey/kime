@@ -39,14 +39,15 @@ pub struct KimeHandler {
 }
 
 impl KimeHandler {
-    pub fn new(screen_num: usize, config: Config) -> Self {
-        let (font_data, index, font_size) = &config.xim_preedit_font;
+    pub fn new(screen_num: usize, mut config: Config) -> Self {
+        let (font_data, index) = config.xim_preedit_font.take();
+        let font_size = config.xim_preedit_font_size;
         // The preedit font can be missing (e.g. neither the configured
         // `xim_preedit_font` nor the fallback is installed), in which case
         // `load_font` yields empty data and parsing fails. Degrade gracefully
         // by disabling the preedit popup window instead of panicking. See #706.
-        let font = match FontVec::try_from_vec_and_index(font_data.clone(), *index) {
-            Ok(font_vec) => Some((FontArc::from(font_vec), *font_size)),
+        let font = match FontVec::try_from_vec_and_index(font_data, index) {
+            Ok(font_vec) => Some((FontArc::from(font_vec), font_size)),
             Err(err) => {
                 log::warn!(
                     "Failed to load xim preedit font; preedit window is disabled: {}",
@@ -441,7 +442,7 @@ impl<C: HasConnection> ServerHandler<X11rbServer<C>> for KimeHandler {
 #[cfg(test)]
 mod tests {
     use super::KimeHandler;
-    use kime_engine_core::Config;
+    use kime_engine_core::{Config, LazyFont};
 
     /// Regression test for #706: when the preedit font cannot be loaded
     /// (`load_font` returns empty data because no matching font is installed),
@@ -452,7 +453,7 @@ mod tests {
         let mut config = Config::default();
         // Simulate a missing font: empty data, as produced by
         // `load_font(...).unwrap_or_default()` when no face matches.
-        config.xim_preedit_font = (Vec::new(), 0, 15.0);
+        config.xim_preedit_font = LazyFont::with_data(Vec::new(), 0);
 
         let handler = KimeHandler::new(0, config);
         assert!(

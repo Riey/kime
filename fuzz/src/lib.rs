@@ -6,8 +6,8 @@ use kime_engine_config::{EngineConfig, HotkeyBehavior, InputCategory};
 use kime_engine_core::{Config, InputEngine, InputResult, ModifierState};
 use std::sync::LazyLock;
 
-/// Preset configs, built once: `Config::new` loads system fonts via fontdb
-/// (hundreds of ms), which must not run per fuzz input.
+/// Preset configs, built once: `Config::new` parses the hangul layouts,
+/// which need not run per fuzz input.
 ///
 /// Mode hotkeys (Hanja/Emoji/Math) are stripped from every preset:
 /// entering Hanja mode spawns the kime-candidate-window child process

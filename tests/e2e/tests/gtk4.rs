@@ -91,6 +91,11 @@ fn g4_smoke() {
     probe.buffer.wait_for("한글", WAIT).expect("committed 한글");
     stage::maps_check_staged(probe.pid(), &staged).expect("local gtk4 immodule loaded");
     assert_preedit_sequence(&probe.preedit_log, &["ㅎ", "하", "한", "ㄱ", "그", "글"]);
+    let log = std::fs::read_to_string(&probe.log).expect("read GTK4 probe log");
+    assert!(
+        !log.contains("signal 'button-press-event' is invalid"),
+        "GTK4 registered a legacy button signal:\n{log}"
+    );
 }
 
 /// G4-01 (#606/#613, PR #775 fix 1): a single Enter press while a preedit is

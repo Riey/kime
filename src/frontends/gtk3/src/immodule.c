@@ -105,10 +105,23 @@ void commit(KimeImContext *ctx) {
   debug("commit(%zu)", ctx->buf.len);
 #endif
 
+#if GTK_CHECK_VERSION(3, 98, 4)
+  // GtkText uses the last preedit cursor to lay out the entry during commit.
+  // Publish the engine's new preedit first. A preedit handler may reset this
+  // context, so emit from a private copy and keep the context alive.
+  gchar *text = g_strndup(ctx->buf.ptr, ctx->buf.len);
+  ctx->buf.len = 0;
+  g_object_ref(ctx);
+  update_preedit(ctx);
+  g_signal_emit(ctx, ctx->signals.commit, 0, text);
+  g_free(text);
+  g_object_unref(ctx);
+#else
   g_signal_emit(ctx, ctx->signals.commit, 0, ctx->buf.ptr);
 
   // clear commit buffer
   ctx->buf.len = 0;
+#endif
 }
 
 KeyRet process_input_result(KimeImContext *ctx, KimeInputResult ret) {

@@ -93,6 +93,33 @@ fn g4_smoke() {
     assert_preedit_sequence(&probe.preedit_log, &["ㅎ", "하", "한", "ㄱ", "그", "글"]);
 }
 
+/// GtkText lays out the entry during commit, using its last preedit cursor.
+/// Clear that cursor before committing a syllable followed by Space.
+#[test]
+#[ignore = "e2e: spawns Xvfb and a GTK4 app; run with --ignored"]
+fn g4_space_commits_without_pango_critical() {
+    let scratch = ScratchDir::new("g4_space");
+    let x = XvfbSession::new(&scratch).expect("start Xvfb");
+    let (probe, staged) = spawn_probe(&x, &scratch, false);
+    x.focus_window(PROBE_TITLE).expect("focus probe window");
+
+    let since = im_len(&probe.preedit_log);
+    x.type_text("gks").expect("type gks");
+    wait_new_preedit(&probe.preedit_log, "한", since);
+    x.key("space").expect("press Space");
+    probe
+        .buffer
+        .wait_for("한 ", WAIT)
+        .expect("committed 한 and Space");
+    stage::maps_check_staged(probe.pid(), &staged).expect("local gtk4 immodule loaded");
+
+    let log = std::fs::read_to_string(&probe.log).expect("read GTK4 probe log");
+    assert!(
+        !log.contains("Pango-CRITICAL"),
+        "GTK4 commit broke layout:\n{log}"
+    );
+}
+
 /// G4-01 (#606/#613, PR #775 fix 1): a single Enter press while a preedit is
 /// visible commits the syllable AND inserts the newline.
 ///

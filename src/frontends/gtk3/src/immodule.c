@@ -361,6 +361,8 @@ GtkWidget *client_get_widget(ClientType *client) {
 #endif
 }
 
+#if !GTK_CHECK_VERSION(3, 98, 4)
+// GTK4 widgets handle focus and IM resets without button-press-event.
 gboolean client_button_press(GtkWidget *widget, GdkEvent *event,
                              gpointer user_data) {
   debug("button");
@@ -369,19 +371,24 @@ gboolean client_button_press(GtkWidget *widget, GdkEvent *event,
 
   return FALSE;
 }
+#endif
 
 void set_client(GtkIMContext *im, ClientType *client) {
   KIME_IM_CONTEXT(im);
   GtkWidget *widget = client_get_widget(client);
 
   if (ctx->widget) {
+#if !GTK_CHECK_VERSION(3, 98, 4)
     g_signal_handlers_disconnect_by_func(ctx->widget,
                                          (GCallback)client_button_press, ctx);
+#endif
     g_object_unref(ctx->widget);
   }
   if (widget) {
+#if !GTK_CHECK_VERSION(3, 98, 4)
     g_signal_connect(widget, "button-press-event",
                      (GCallback)client_button_press, ctx);
+#endif
     g_object_ref(widget);
   }
   ctx->widget = widget;
@@ -441,10 +448,12 @@ void im_context_finalize(GObject *obj) {
   KIME_IM_CONTEXT(obj);
   str_buf_delete(&ctx->buf);
   if (ctx->widget) {
+#if !GTK_CHECK_VERSION(3, 98, 4)
     // set_client(NULL) may never be called; drop our handler here so a
     // widget outliving this context can't call back into freed memory.
     g_signal_handlers_disconnect_by_func(ctx->widget,
                                          (GCallback)client_button_press, ctx);
+#endif
     g_object_unref(ctx->widget);
     ctx->widget = NULL;
   }

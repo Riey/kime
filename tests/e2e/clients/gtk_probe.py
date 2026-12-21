@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GTK3/GTK4 text probe for the kime e2e harness.
 
-Usage: gtk_probe.py <3|4> <outfile> [--textview]
+Usage: gtk_probe.py <3|4> <outfile> [--textview] [--password]
 
 Every 150ms:
   <outfile>          committed widget text (truncated rewrite)
@@ -13,6 +13,8 @@ Prints READY on stderr once the window is presented and the widget focused.
 
 --textview uses a Gtk.TextView instead of a Gtk.Entry — Entries cannot take
 newlines/tabs, which the bypassed-key tests (#606/#613, PR #775) need.
+--password gives the Gtk.Entry the password input purpose, which GTK passes
+to the input method as the text input's content purpose.
 GTK3 TextView has no preedit-changed signal; the probe logs that to stderr
 and still dumps buffer + cursor.
 """
@@ -22,6 +24,7 @@ import sys
 ver = sys.argv[1]
 out = sys.argv[2]
 textview = '--textview' in sys.argv[3:]
+password = '--password' in sys.argv[3:]
 
 import gi
 
@@ -80,6 +83,8 @@ if ver == '3':
                 buf.props.cursor_position)
     else:
         widget = Gtk.Entry()
+        if password:
+            widget.set_input_purpose(Gtk.InputPurpose.PASSWORD)
         hook_preedit(widget)
 
         def dump():
@@ -115,6 +120,8 @@ else:
                     buf.props.cursor_position)
         else:
             widget = Gtk.Entry()
+            if password:
+                widget.set_input_purpose(Gtk.InputPurpose.PASSWORD)
             # preedit-changed lives on the GtkText delegate in GTK4
             try:
                 hook_preedit(widget.get_delegate())

@@ -34,6 +34,11 @@ impl WlStack {
     /// (text-input-v3), then wait until the compositor activated kime for the
     /// probe (keys injected earlier would be bypassed and reach the client raw).
     fn new(name: &str, config: &str) -> WlStack {
+        Self::with_probe(name, config, false)
+    }
+
+    /// [`WlStack::new`], with a password Entry when `password` is set.
+    fn with_probe(name: &str, config: &str, password: bool) -> WlStack {
         let scratch = ScratchDir::new(name);
         let sway = SwaySession::new(&scratch).expect("start sway");
         let inject = VkbdInjector::new(sway.socket(), &scratch).expect("start injector");
@@ -45,6 +50,7 @@ impl WlStack {
             &GtkProbeOpts {
                 gtk_major: 4,
                 textview: false,
+                password,
             },
             &scratch,
         )
@@ -447,4 +453,29 @@ fn w05_782_survives_keymapless_seat() {
          merges); trace: {}",
         kime_wl.trace.display()
     );
+}
+
+/// W-06: a password field gets the keys unconverted in Hangul mode.
+///
+/// The text input reports the password content purpose, which input-method-v2
+/// relays as `content_type`. kime ignored it and composed the password into
+/// Hangul (`gksrmf` → `한글`), so a password typed in Hangul mode was wrong.
+/// Keys must now reach the client as they are, without any preedit.
+#[test]
+#[ignore = "e2e: spawns sway and kime-wayland; run with --ignored"]
+fn w06_password_field_bypasses_hangul() {
+    let mut s = WlStack::with_probe("w06_password", kime::HANGUL_CONFIG, true);
+
+    s.inject.tap_seq(&key::GKSRMF).expect("inject gksrmf");
+
+    s.probe
+        .buffer
+        .wait_for("gksrmf", Duration::from_secs(10))
+        .expect("password field got the keys unconverted");
+    let seen = preedits(&s.probe.preedit_log);
+    assert!(
+        seen.iter().all(String::is_empty),
+        "password field got a preedit: {seen:?}"
+    );
+    assert!(s.kime.alive(), "kime-wayland died during the test");
 }

@@ -44,6 +44,9 @@ use xkbcommon::xkb::{
 };
 
 const ZWP_TEXT_INPUT_V1_PREEDIT_STYLE_UNDERLINE: u32 = 5;
+/// `password` in both text-input-v1's and text-input-v3's `content_purpose`,
+/// the enums input-method-v1 and input-method-v2 relay.
+const CONTENT_PURPOSE_PASSWORD: u32 = 8;
 
 /// Registry state for binding globals
 struct Globals {
@@ -62,6 +65,10 @@ struct InputMethodV2State {
     pending: PendingActivation,
     grab_activate: bool,
     keymap_init: bool,
+    /// The content purpose received since the last `done` is `password`.
+    /// Double-buffered like activation; `activate` resets it, since the text
+    /// input's state starts over.
+    pending_password: bool,
 }
 
 /// `activate`/`deactivate` events received since the last `done`.
@@ -143,6 +150,10 @@ pub struct AppState {
     /// no preedit. Reset whenever a text input is activated or deactivated,
     /// since the client drops its preedit with the old context.
     last_preedit: String,
+    /// The focused text input is a password field: keys go to the client
+    /// unconverted, whatever the input mode, so a password typed in Hangul
+    /// mode isn't composed into Hangul.
+    password: bool,
     should_exit: bool,
 
     // Wayland state
@@ -174,6 +185,7 @@ impl AppState {
             )),
             repeat_bypassed: false,
             last_preedit: String::new(),
+            password: false,
             should_exit: false,
             globals: Globals {
                 seat: None,
@@ -228,6 +240,7 @@ impl AppState {
             pending: PendingActivation::default(),
             grab_activate: false,
             keymap_init: false,
+            pending_password: false,
         });
 
         Ok(())
@@ -381,7 +394,7 @@ impl AppState {
                 .as_ref()
                 .map(|s| s.grab_activate)
                 .unwrap_or(false);
-            if v2_grab_activate {
+            if v2_grab_activate && !self.password {
                 let hwcode = (key + 8) as u16;
                 if let Some(code) = KeyCode::from_hardware_code(hwcode, self.numlock) {
                     let ret = self
@@ -412,7 +425,7 @@ impl AppState {
                 .as_ref()
                 .map(|s| s.grab_activate)
                 .unwrap_or(false);
-            if v1_grab_activate {
+            if v1_grab_activate && !self.password {
                 let hwcode = (key + 8) as u16;
                 if let Some(code) = KeyCode::from_hardware_code(hwcode, self.numlock) {
                     let ret = self
@@ -687,6 +700,12 @@ impl Dispatch<ZwpInputMethodV2, ()> for AppState {
             zwp_input_method_v2::Event::Activate => {
                 if let Some(ref mut im_state) = state.im_v2 {
                     im_state.pending.activate();
+                    im_state.pending_password = false;
+                }
+            }
+            zwp_input_method_v2::Event::ContentType { purpose, .. } => {
+                if let Some(im_state) = &mut state.im_v2 {
+                    im_state.pending_password = u32::from(purpose) == CONTENT_PURPOSE_PASSWORD;
                 }
             }
             zwp_input_method_v2::Event::Deactivate => {
@@ -734,6 +753,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for AppState {
                     if let Some(ref mut im_state) = state.im_v2 {
                         im_state.grab_activate = true;
                     }
+                }
+
+                if let Some(im_state) = &state.im_v2 {
+                    state.password = im_state.pending_password;
                 }
             }
             _ => {}
@@ -788,7 +811,8 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for AppState {
                     .im_v2
                     .as_ref()
                     .map(|s| s.grab_activate)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    && !state.password;
 
                 if is_pressed && grab_activate {
                     let hwcode = (key + 8) as u16;
@@ -905,8 +929,10 @@ impl Dispatch<ZwpInputMethodV1, ()> for AppState {
         match event {
             zwp_input_method_v1::Event::Activate { id: im_ctx } => {
                 log::trace!("input_method_v1: Activate");
-                // Fresh context: it shows no preedit yet.
+                // Fresh context: it shows no preedit yet, and its content type
+                // follows.
                 state.last_preedit.clear();
+                state.password = false;
                 state.engine.update_layout_state().ok();
 
                 // Grab keyboard
@@ -973,6 +999,9 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for AppState {
             zwp_input_method_context_v1::Event::CommitState { serial } => {
                 state.serial = serial;
             }
+            zwp_input_method_context_v1::Event::ContentType { purpose, .. } => {
+                state.password = purpose == CONTENT_PURPOSE_PASSWORD;
+            }
             zwp_input_method_context_v1::Event::Reset => {
                 log::trace!("input_method_context_v1: Reset");
                 // The client already committed the preedit itself (e.g. Chromium on a mouse
@@ -1030,7 +1059,8 @@ impl Dispatch<WlKeyboard, ()> for AppState {
                     .im_v1
                     .as_ref()
                     .map(|s| s.grab_activate)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    && !state.password;
 
                 if is_pressed && grab_activate {
                     let hwcode = (key + 8) as u16;

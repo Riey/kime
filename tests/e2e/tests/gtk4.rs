@@ -24,6 +24,7 @@ fn spawn_probe(x: &XvfbSession, scratch: &ScratchDir, textview: bool) -> (GuiPro
     let opts = GtkProbeOpts {
         gtk_major: 4,
         textview,
+        password: false,
     };
     let probe = probes::spawn_gtk_probe_x11(x, &env, &opts, scratch).expect("start gtk4 probe");
     (probe, staged)

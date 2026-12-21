@@ -124,6 +124,8 @@ pub struct GtkProbeOpts {
     pub gtk_major: u8,
     /// Use a `Gtk.TextView` (accepts Enter/Tab) instead of a `Gtk.Entry`.
     pub textview: bool,
+    /// Give the `Gtk.Entry` the password input purpose.
+    pub password: bool,
 }
 
 /// GTK probe on a harness X display, with staged-immodule env from
@@ -173,6 +175,9 @@ fn spawn_gtk_common(
         .arg(&out);
     if opts.textview {
         cmd.arg("--textview");
+    }
+    if opts.password {
+        cmd.arg("--password");
     }
     cmd.stdout(Stdio::null()).stderr(logfile);
     let name = format!("gtk{}-probe", opts.gtk_major);

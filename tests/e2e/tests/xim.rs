@@ -235,6 +235,7 @@ fn x03_783_gtk3_xim_client_commits() {
         &probes::GtkProbeOpts {
             gtk_major: 3,
             textview: false,
+            password: false,
         },
         &scratch,
     )

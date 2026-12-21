@@ -31,6 +31,7 @@ fn spawn_probe(
     let opts = GtkProbeOpts {
         gtk_major: 3,
         textview,
+        password: false,
     };
     let probe = probes::spawn_gtk_probe_x11(x, &env, &opts, scratch).expect("start gtk3 probe");
     (probe, staged)

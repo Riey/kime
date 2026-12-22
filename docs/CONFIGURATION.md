@@ -443,7 +443,10 @@ composer, so typing 가, the hanja key, `Esc` and then ㄱ gives 각. Only a
 pick commits a hanja; switching category while the list is open commits
 the hangul syllable.
 
-The highlighted candidate is shown in the preedit.
+In the Wayland popup the highlighted candidate is shown in the preedit.
+With `kime-candidate-window` the preedit is empty while the window is open, because an application that loses focus to the window would commit it.
+
+If `kime-candidate-window` takes keyboard focus, it handles the keys above itself, except that `Q` also closes it and any other key does nothing.
 
 With the mouse, click a candidate to commit it. In the Wayland popup the
 row under the pointer is shaded, a click commits on release over the row

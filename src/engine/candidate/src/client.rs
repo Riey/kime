@@ -11,11 +11,9 @@ const READY_TIMEOUT_MS: u16 = 200;
 
 /// A handle to a running `kime-candidate-window`.
 ///
-/// The child is a pure renderer: it never reads the keyboard. The input method
-/// owns the keyboard and drives the display over stdin. On Wayland the keys
-/// reach the input method through `zwp_input_method_keyboard_grab_v2` while the
-/// application keeps focus, and the child only sees them if the compositor
-/// focuses it, which also deactivates the text input the session serves.
+/// While the application keeps keyboard focus, the input method handles the
+/// keys and drives the display over stdin. If the compositor focuses the child
+/// instead, the keys reach only the child, which handles them itself.
 ///
 /// # Wire format
 ///
@@ -28,7 +26,7 @@ const READY_TIMEOUT_MS: u16 = 200;
 /// * `hl <n>` -- highlight absolute candidate index `n`
 /// * `quit` -- exit without selecting
 ///
-/// Child to parent: the absolute index of a mouse clicked candidate, as a
+/// Child to parent: the absolute index of the picked candidate, as a
 /// decimal integer on its own line, then exit. Replying with an index rather
 /// than the candidate text keeps the reply immune to escaping problems and lets
 /// the engine resolve it against the dictionary slice it already owns.

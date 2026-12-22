@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+pub mod popup;
 pub mod state;
 
 #[derive(Clone, Copy)]

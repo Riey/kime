@@ -1819,6 +1819,7 @@ dependencies = [
  "kime-engine-backend",
  "kime-engine-candidate",
  "kime-engine-dict",
+ "log",
 ]
 
 [[package]]
@@ -1940,6 +1941,7 @@ dependencies = [
 name = "kime-wayland"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "kime-engine-core",
  "kime-version",
  "libc",

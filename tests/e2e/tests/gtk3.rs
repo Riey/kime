@@ -274,8 +274,8 @@ fn g3_02_617_no_zombie_candidates() {
 /// G3-02b (#780, fix: #787): a GLOBAL hotkey firing while the hanja popup is
 /// open must close the popup, not leak it.
 ///
-/// Global hotkeys are merged into `mode_hotkeys[Hanja]`, so Esc in hanja mode
-/// matches `!Switch Latin` and lands in `Engine::set_input_category` — which
+/// Global hotkeys are merged into `mode_hotkeys[Hanja]`, so AltR in hanja mode
+/// matches `!Toggle` and lands in `Engine::set_input_category` — which
 /// cleared `mode` without dispatching the active mode's `reset()`, leaving
 /// `hanja_mode.client` owning a popup nothing could ever close: the process
 /// stayed alive indefinitely and became a permanently unreaped zombie once it
@@ -319,13 +319,14 @@ fn g3_02b_780_global_hotkey_closes_candidate() {
     )
     .expect("hanja candidate window did not spawn");
 
-    // Esc: merged global hotkey `!Switch Latin` → Engine::set_input_category.
+    // AltR: merged global hotkey `!Toggle` → Engine::set_input_category. Not
+    // Esc, which hanja mode binds to `Cancel`.
     // With the #787 fix the active mode's reset() runs first (Client::close
     // kill+reap); pre-fix the popup outlives this wait.
     x.focus_window(PROBE_TITLE).expect("refocus probe window");
-    x.key("Escape").expect("press Escape");
+    x.key("Alt_R").expect("press Alt_R");
     proc::wait_until(
-        &format!("candidate child {child} to be closed AND reaped after Esc"),
+        &format!("candidate child {child} to be closed AND reaped after AltR"),
         WAIT,
         || !child_pids(probe.pid()).contains(&child),
     )
@@ -336,7 +337,7 @@ fn g3_02b_780_global_hotkey_closes_candidate() {
     probe
         .buffer
         .wait_contains("d", WAIT)
-        .expect("Esc did not switch the category to Latin (expected a literal 'd')");
+        .expect("AltR did not switch the category to Latin (expected a literal 'd')");
 }
 
 /// Stage the local GTK3 immodule, write a Hangul config, and spawn the

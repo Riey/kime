@@ -349,7 +349,13 @@ impl InputEngineMode for HanjaMode {
         }
     }
 
+    /// Empty while `kime-candidate-window` shows the list: that window may take
+    /// focus, and a client losing focus commits whatever preedit it displays.
     fn preedit_str(&self, buf: &mut String) {
+        if self.client.is_some() {
+            return;
+        }
+
         if let Some(state) = self.state.as_ref() {
             buf.push_str(state.selected());
         }

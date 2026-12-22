@@ -557,15 +557,25 @@ impl AppState {
         }
     }
 
-    /// Keep the poller watching the candidate window for exactly as long as the
-    /// engine is waiting on it.
+    /// Whether a text input is there to receive what the engine commits.
+    fn is_active(&self) -> bool {
+        self.im_v2.as_ref().is_some_and(|s| s.grab_activate)
+            || self.im_v1.as_ref().is_some_and(|s| s.im_ctx.is_some())
+    }
+
+    /// Keep the poller watching the candidate window for as long as the engine
+    /// is waiting on it and a text input is active.
+    ///
+    /// A window that took focus deactivated the text input, and answers before
+    /// focus returns. Its pipe is left alone until then: text committed in
+    /// between would reach nobody, and activation collects the answer itself.
     ///
     /// We watch our own `dup` of the engine's pipe rather than the engine's fd.
     /// The engine closes its copy as soon as the session ends, which would leave
     /// us deregistering a dead fd -- and a recycled fd number could see us watch,
     /// or cancel, something else entirely.
     fn sync_candidate_registration(&mut self, registry: &mio::Registry) {
-        let wanted = if self.engine_ready {
+        let wanted = if self.engine_ready || !self.is_active() {
             None
         } else {
             self.engine.ready_fd()
@@ -619,7 +629,8 @@ impl AppState {
         // Stop watching before the engine drops its end of the pipe.
         self.deregister_candidate(registry);
 
-        if self.engine_ready || !self.engine.check_ready() {
+        // The text input may have been deactivated in this same poll batch.
+        if self.engine_ready || !self.is_active() || !self.engine.check_ready() {
             return;
         }
 

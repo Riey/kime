@@ -1,4 +1,4 @@
-use kime_engine_core::{load_engine_config_from_config_dir, Key, KeyCode, KeyMap};
+use kime_engine_core::{Key, KeyCode, KeyMap};
 
 use kime_engine_core::{Config, InputCategory, InputEngine, InputResult};
 use owo_colors::{OwoColorize, Style};
@@ -85,7 +85,8 @@ impl Check {
                 CondResult::Ok
             }
             Check::EngineWorks => {
-                let config = load_engine_config_from_config_dir().unwrap_or_default();
+                // The key sequence below is dubeolsik, so don't use the user's config
+                let config = Config::default();
                 let mut engine = InputEngine::new(&config);
 
                 check_input(
@@ -297,5 +298,31 @@ fn main() -> Result<(), CheckFailedError> {
         Ok(())
     } else {
         Err(CheckFailedError)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_works_with_sebeolsik_user_config() {
+        let config_home = env::temp_dir().join(format!("kime-check-test-{}", std::process::id()));
+        std::fs::create_dir_all(config_home.join("kime")).unwrap();
+        std::fs::write(
+            config_home.join("kime/config.yaml"),
+            "engine:\n  hangul:\n    layout: sebeolsik-3sin-p2\n",
+        )
+        .unwrap();
+        env::set_var("XDG_CONFIG_HOME", &config_home);
+
+        let ret = Check::EngineWorks.cond();
+
+        std::fs::remove_dir_all(&config_home).unwrap();
+
+        match ret {
+            CondResult::Ok => {}
+            CondResult::Fail(msg) | CondResult::Ignore(msg) => panic!("{}", msg),
+        }
     }
 }
